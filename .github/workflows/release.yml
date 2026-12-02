@@ -195,10 +195,14 @@ jobs:
           REF: ${{ inputs.ref }}
         run: |
           prev="$(gh release view --repo "$GITHUB_REPOSITORY" --json body --jq .body 2>/dev/null | sed -n 's/^Source commit: \([0-9a-f]\{7,40\}\)$/\1/p' | tail -n 1 || true)"
-          range="$REF"
+          range=""
           if [ -n "$prev" ] && git -C source cat-file -e "$prev^{commit}" 2>/dev/null; then range="$prev..$REF"; fi
           {
-            git -C source log --no-merges --format='- %s' -n 50 "$range"
+            if [ -n "$range" ]; then
+              git -C source log --no-merges --format='- %s' -n 50 "$range"
+            else
+              echo "First release."
+            fi
             echo
             echo "Source commit: $(git -C source rev-parse "$REF^{commit}")"
           } > "$RUNNER_TEMP/notes.md"
