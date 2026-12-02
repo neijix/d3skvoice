@@ -1,0 +1,225 @@
+# Builds, signs and publishes the app's release packages. The private source is checked out at the
+# given commit with a read-only deploy key.
+#   gh workflow run release.yml -f ref=<commit>                                  build only: the packages
+#                                                                                are a 1-day run artifact
+#   gh workflow run release.yml -f ref=<commit> -f publish=true -f run_id=<id>   publish that build, no rebuild
+# `package` builds each OS's installer and per-OS snapshot archive on a hosted runner; `build` (the only
+# job holding the environment "release", default branch only) has no source checkout: it lists what the
+# package jobs built in SHA256SUMS and signs it.
+# publish=true refuses unless run_id is a successful release.yml run of this repo for the same ref,
+# downloads its artifact, verifies SHA256SUMS and its signature against the pinned public key, then
+# publishes those bytes with release notes passed through the public scan (a hit fails the run before
+# any draft is created).
+# Only the Run workflow button starts it: no push, tag or pull_request trigger, so a fork can never
+# reach the secrets.
+name: release
+run-name: release ${{ inputs.ref }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Source commit to release'
+        type: string
+        required: true
+      publish:
+        description: 'Publish the release of a finished build (needs run_id), instead of building'
+        type: boolean
+        default: false
+      run_id:
+        description: 'publish=true: the id of the successful release.yml run (publish=false) for this ref'
+        type: string
+        default: ''
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+  DOTNET_NOLOGO: '1'
+  DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+
+jobs:
+  package:
+    if: ${{ !inputs.publish && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+    strategy:
+      fail-fast: true
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    permissions: {}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: ${{ secrets.SOURCE_REPO }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          ref: ${{ inputs.ref }}
+          path: source
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          python-version: '3.12'
+      - name: Node version of the page
+        id: node
+        shell: bash
+        run: |
+          if [ -f source/web/.nvmrc ]; then echo "file=source/web/.nvmrc" >> "$GITHUB_OUTPUT"; fi
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        if: steps.node.outputs.file != ''
+        with:
+          node-version-file: ${{ steps.node.outputs.file }}
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
+        with:
+          dotnet-version: 10.0.x
+      # release.sh runs the snapshot builder with $PYTHON: uv's 3.12, never the image's own python3. The
+      # package bundles this runner's uv (tools/uv) and publishes the C# app self-contained with the page
+      # built by Node: the installed app needs neither.
+      - name: Point release.sh at Python 3.12
+        shell: bash
+        run: uv python install 3.12 && py="$(uv python find 3.12)" && echo "PYTHON=$py" >> "$GITHUB_ENV"
+      # Inno Setup 6 builds the Windows setup; install it when the image lacks it.
+      - name: Inno Setup 6
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          if (-not (Test-Path $iscc) -and -not (Get-Command ISCC.exe -ErrorAction SilentlyContinue)) {
+            choco install innosetup --no-progress -y
+            if ($LASTEXITCODE -ne 0) { throw 'Inno Setup 6 did not install' }
+          }
+          if (Test-Path $iscc) { Add-Content -Path $env:GITHUB_PATH -Value (Split-Path $iscc) }
+      - name: Build this OS's package
+        shell: bash
+        working-directory: source
+        run: bash packaging/release.sh package --out "$RUNNER_TEMP/dist"
+        env:
+          NuGetPackageSourceCredentials_github: Username=${{ github.repository_owner }};Password=${{ secrets.PACKAGES_READ_TOKEN }}
+          DOTNET_CLI_HOME: ${{ runner.temp }}/dotnet-home
+          NUGET_PACKAGES: ${{ runner.temp }}/nuget-packages
+          NUGET_HTTP_CACHE_PATH: ${{ runner.temp }}/nuget-http
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: package-${{ matrix.os }}
+          path: ${{ runner.temp }}/dist/
+          retention-days: 1
+          if-no-files-found: error
+
+  build:
+    needs: package
+    if: ${{ !inputs.publish && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+    runs-on: ubuntu-latest
+    environment: release
+    permissions: {}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: package-*
+          merge-multiple: true
+          path: dist
+      - name: SHA256SUMS and its signature
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: |
+          [ -n "$RELEASE_SIGNING_KEY" ] || { echo "the release environment has no RELEASE_SIGNING_KEY secret" >&2; exit 1; }
+          cd dist
+          ls -1 | grep -v '^SHA256SUMS' | sort > "$RUNNER_TEMP/assets.txt"
+          [ -s "$RUNNER_TEMP/assets.txt" ] || { echo "no package to list" >&2; exit 1; }
+          xargs sha256sum < "$RUNNER_TEMP/assets.txt" > SHA256SUMS
+          key="$RUNNER_TEMP/release-signing-key.pem"
+          (umask 077; printf '%s\n' "$RELEASE_SIGNING_KEY" > "$key")
+          trap 'rm -f "$key"' EXIT
+          openssl dgst -sha256 -sign "$key" -out SHA256SUMS.sig SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: packages
+          path: dist/
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    if: ${{ inputs.publish && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    timeout-minutes: 20
+    steps:
+      - name: Require a successful build of this ref
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ inputs.ref }}
+          RUN_ID: ${{ inputs.run_id }}
+        run: |
+          [ -n "$RUN_ID" ] || { echo "artifact expired: dispatch publish=false again" >&2; exit 1; }
+          case "$RUN_ID" in *[!0-9]*) echo "run_id must be a run number" >&2; exit 1 ;; esac
+          info="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}" --jq '[.conclusion, .path, .display_title] | join("|")')" \
+            || { echo "run_id ${RUN_ID} is not a run of this repository" >&2; exit 1; }
+          case "$info" in
+            "success|.github/workflows/release.yml"*"|release ${REF}") ;;
+            *) echo "run_id ${RUN_ID} is not a successful release.yml run for ref ${REF}" >&2; exit 1 ;;
+          esac
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: public
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: ${{ secrets.SOURCE_REPO }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          ref: ${{ inputs.ref }}
+          path: source
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Download the build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run_id }}
+        run: |
+          gh run download "$RUN_ID" -R "$GITHUB_REPOSITORY" -n packages -D dist > /dev/null 2>&1 \
+            || { echo "artifact expired: dispatch publish=false again" >&2; exit 1; }
+      - name: Verify the checksums and their signature
+        run: |
+          pem="$(jq -r '.signing.publicKeyPem // empty' source/release.json)"
+          [ -n "$pem" ] || { echo "release.json has no signing.publicKeyPem" >&2; exit 1; }
+          printf '%s\n' "$pem" > "$RUNNER_TEMP/release-public-key.pem"
+          openssl dgst -sha256 -verify "$RUNNER_TEMP/release-public-key.pem" -signature dist/SHA256SUMS.sig dist/SHA256SUMS \
+            || { echo "SHA256SUMS.sig does not match the pinned public key" >&2; exit 1; }
+          (cd dist && sha256sum --quiet -c SHA256SUMS) || { echo "a file does not match SHA256SUMS" >&2; exit 1; }
+      - name: Release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ inputs.ref }}
+        run: |
+          prev="$(gh release view --repo "$GITHUB_REPOSITORY" --json body --jq .body 2>/dev/null | sed -n 's/^Source commit: \([0-9a-f]\{7,40\}\)$/\1/p' | tail -n 1 || true)"
+          range="$REF"
+          if [ -n "$prev" ] && git -C source cat-file -e "$prev^{commit}" 2>/dev/null; then range="$prev..$REF"; fi
+          {
+            git -C source log --no-merges --format='- %s' -n 50 "$range"
+            echo
+            echo "Source commit: $(git -C source rev-parse "$REF^{commit}")"
+          } > "$RUNNER_TEMP/notes.md"
+      - name: Scan the notes
+        env:
+          SOURCE_REPO: ${{ secrets.SOURCE_REPO }}
+        run: |
+          (umask 077; printf '%s\n' "$SOURCE_REPO" > "$RUNNER_TEMP/public-scan-terms.txt")
+          rc=0
+          python3 public/.github/scan_release.py --terms "$RUNNER_TEMP/public-scan-terms.txt" "$RUNNER_TEMP/notes.md" > "$RUNNER_TEMP/notes-scan.out" 2>&1 || rc=$?
+          rm -f "$RUNNER_TEMP/notes-scan.out" "$RUNNER_TEMP/public-scan-terms.txt"
+          if [ "$rc" = 0 ]; then echo "ok   notes scan"; else echo "FAIL notes scan (exit $rc; run the scan on the notes locally)"; fi
+          exit "$rc"
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          deb="$(cd dist && ls d3skvoice-*-linux-all.deb | head -n 1)"
+          [ -n "$deb" ] || { echo "the build has no .deb to read the version from" >&2; exit 1; }
+          version="${deb#d3skvoice-}"; version="${version%-linux-all.deb}"
+          tag="v$version"
+          pre=""; case "$version" in *-*) pre="--prerelease" ;; esac
+          gh release create "$tag" dist/* --repo "$GITHUB_REPOSITORY" --title "$tag" --notes-file "$RUNNER_TEMP/notes.md" --target "$(git -C public rev-parse HEAD)" --draft $pre
+          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false
