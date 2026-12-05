@@ -143,9 +143,17 @@ jobs:
           NSIS_SHA256: c7d27f780ddb6cffb4730138cd1591e841f4b7edb155856901cdf5f214394fa1
         run: |
           $zip = Join-Path $env:RUNNER_TEMP 'nsis.zip'
-          Invoke-WebRequest -Uri 'https://downloads.sourceforge.net/project/nsis/NSIS%203/3.11/nsis-3.11.zip' -OutFile $zip
-          $got = (Get-FileHash -Algorithm SHA256 -Path $zip).Hash.ToLowerInvariant()
-          if ($got -ne $env:NSIS_SHA256) { Remove-Item $zip; throw 'the NSIS download does not match its pinned SHA-256' }
+          # A SourceForge mirror can answer with a page instead of the zip: the hash check sends it back.
+          $got = ''
+          for ($try = 1; $try -le 4 -and $got -ne $env:NSIS_SHA256; $try++) {
+            if ($try -gt 1) { Start-Sleep -Seconds 10 }
+            curl.exe -fsSL --retry 3 -o $zip 'https://downloads.sourceforge.net/project/nsis/NSIS%203/3.11/nsis-3.11.zip'
+            if ($LASTEXITCODE -eq 0 -and (Test-Path $zip)) {
+              $got = (Get-FileHash -Algorithm SHA256 -Path $zip).Hash.ToLowerInvariant()
+            }
+            if ($got -ne $env:NSIS_SHA256) { Write-Output "NSIS download $try does not match its pinned SHA-256" }
+          }
+          if ($got -ne $env:NSIS_SHA256) { Remove-Item $zip -ErrorAction SilentlyContinue; throw 'the NSIS download does not match its pinned SHA-256' }
           Expand-Archive -Path $zip -DestinationPath (Join-Path $env:RUNNER_TEMP 'nsis')
           Add-Content -Path $env:GITHUB_ENV -Value ('NSISDIR=' + (Join-Path $env:RUNNER_TEMP 'nsis\nsis-3.11'))
       # The build runs with no signing key in its environment, so no dependency script (NuGet, npm, the
