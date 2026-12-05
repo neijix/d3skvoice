@@ -12,22 +12,31 @@ Take the file for your system from the
 
 | System | File |
 |---|---|
-| Linux | `d3skvoice-<version>-linux-all.deb` |
-| macOS | `d3skvoice-<version>-macos-all.pkg` |
 | Windows (x64) | `d3skvoice-<version>-windows-x86_64-setup.exe` |
+| Linux (x86_64 only) | `d3skvoice-<version>-linux-x86_64.tar.gz` |
+| macOS | `d3skvoice-<version>-macos-all.pkg` |
 
-- **Linux**: `sudo apt install ./d3skvoice-<version>-linux-all.deb`, then run `d3skvoice-setup`.
-- **macOS**: open the `.pkg`; it unpacks a setup folder beside it and opens Terminal on it.
-- **Windows**: run the `.exe`; it unpacks a setup folder beside it and opens the wizard.
+- **Windows**: run the setup. Its pages ask for the install folder, the ports, the settings
+  folder, start at login and start now. Silent: `setup.exe /S /D=<folder>` (add `/R` to start the
+  app again after an update). Remove it from Apps & features; it asks before it deletes your data
+  or settings, and keeps both when you decline.
+- **Linux**: unpack the tar, then run `./setup.sh install <folder>` (`--start`, `--autostart`,
+  `--port`, `--engine-port` and `--config` are optional). `./setup.sh uninstall <folder>` keeps
+  your data unless you add `--delete-data` or `--delete-settings`.
+- **macOS**: open the `.pkg`; it puts a setup folder beside it and opens Terminal on it.
 
-The wizard asks where to install, where to keep your vocabulary and replacements, the port, whether
-to start at login and whether to start now. The speech model (about 1.6 GB) is downloaded at install
-time. To remove the program, run the same setup with `--uninstall --dir <folder>`.
+The setup does not download the speech model (about 1.6 GB). The app downloads it the first time
+it starts, and its page shows each step and the progress. Dictation works when the download ends.
+
+An install made by an earlier release (its Windows installer, its Debian package or the Python
+wizard) is not updated. Uninstall it and reinstall with the files above; copy its `data/` folder
+by hand to keep your history.
 
 ## Update
 
-The Update button in the page looks for a newer release here, downloads it and installs it in the
-folder the program already lives in, keeping your settings. No GitHub account or sign-in is needed.
+The Update button in the page looks for a newer release here and installs it in the folder the
+program already lives in, keeping your data and settings. On Windows and Linux it runs the new
+version's setup and shows each step in the page. No GitHub account or sign-in is needed.
 Every release carries `SHA256SUMS` and `SHA256SUMS.sig`; the app verifies the signature against the
 public key built into it before it installs anything.
 

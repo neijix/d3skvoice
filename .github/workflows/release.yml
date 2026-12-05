@@ -3,9 +3,12 @@
 #   gh workflow run release.yml -f ref=<commit>                                  build only: the packages
 #                                                                                are a 1-day run artifact
 #   gh workflow run release.yml -f ref=<commit> -f publish=true -f run_id=<id>   publish that build, no rebuild
-# `package` builds each OS's installer and per-OS snapshot archive on a hosted runner; `build` (the only
-# job holding the environment "release", default branch only) has no source checkout: it lists what the
-# package jobs built in SHA256SUMS and signs it.
+# `package` builds the macOS .pkg and snapshot archive on a hosted macOS runner and uploads them. `build`
+# (the only job holding the environment "release", default branch only) checks the source out on a hosted
+# Windows runner and builds the Windows setup and the Linux tar.gz with packaging/build-packages.sh
+# (d3sk-release); the macOS files join them as ready assets, so one SHA256SUMS and one signature cover
+# every file. The key exists only in that script's step, in a file outside the checkout that is removed
+# when the step ends. The artifact it uploads is the one publish republishes.
 # publish=true refuses unless run_id is a successful release.yml run of this repo for the same ref,
 # downloads its artifact, verifies SHA256SUMS and its signature against the pinned public key, then
 # publishes those bytes with release notes passed through the public scan (a hit fails the run before
@@ -43,11 +46,7 @@ env:
 jobs:
   package:
     if: ${{ !inputs.publish && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
-    strategy:
-      fail-fast: true
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: macos-latest
     permissions: {}
     timeout-minutes: 45
     steps:
@@ -79,18 +78,7 @@ jobs:
       - name: Point release.sh at Python 3.12
         shell: bash
         run: uv python install 3.12 && py="$(uv python find 3.12)" && echo "PYTHON=$py" >> "$GITHUB_ENV"
-      # Inno Setup 6 builds the Windows setup; install it when the image lacks it.
-      - name: Inno Setup 6
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
-          if (-not (Test-Path $iscc) -and -not (Get-Command ISCC.exe -ErrorAction SilentlyContinue)) {
-            choco install innosetup --no-progress -y
-            if ($LASTEXITCODE -ne 0) { throw 'Inno Setup 6 did not install' }
-          }
-          if (Test-Path $iscc) { Add-Content -Path $env:GITHUB_PATH -Value (Split-Path $iscc) }
-      - name: Build this OS's package
+      - name: Build the macOS package
         shell: bash
         working-directory: source
         run: bash packaging/release.sh package --out "$RUNNER_TEMP/dist"
@@ -101,7 +89,7 @@ jobs:
           NUGET_HTTP_CACHE_PATH: ${{ runner.temp }}/nuget-http
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: package-${{ matrix.os }}
+          name: package-macos
           path: ${{ runner.temp }}/dist/
           retention-days: 1
           if-no-files-found: error
@@ -109,33 +97,92 @@ jobs:
   build:
     needs: package
     if: ${{ !inputs.publish && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
     environment: release
     permissions: {}
-    timeout-minutes: 20
+    timeout-minutes: 60
     steps:
+      # Windows git defaults to core.autocrlf=true: without this the shell scripts reach bash and the Linux tar with CRLF.
+      - name: Keep LF line endings in the checkout
+        shell: bash
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: ${{ secrets.SOURCE_REPO }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          ref: ${{ inputs.ref }}
+          path: source
+          persist-credentials: false
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           pattern: package-*
           merge-multiple: true
-          path: dist
-      - name: SHA256SUMS and its signature
+          path: ${{ runner.temp }}/macos
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          python-version: '3.12'
+      - name: Node version of the page
+        id: node
+        shell: bash
+        run: |
+          if [ -f source/web/.nvmrc ]; then echo "file=source/web/.nvmrc" >> "$GITHUB_OUTPUT"; fi
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        if: steps.node.outputs.file != ''
+        with:
+          node-version-file: ${{ steps.node.outputs.file }}
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6
+        with:
+          dotnet-version: 10.0.x
+      - name: Point build-packages.sh at Python 3.12
+        shell: bash
+        run: uv python install 3.12 && py="$(uv python find 3.12)" && echo "PYTHON=$py" >> "$GITHUB_ENV"
+      # NSIS builds the Windows setup. The zip is pinned by its SHA-256: a different file stops the job.
+      - name: NSIS 3.11
+        shell: pwsh
+        env:
+          NSIS_SHA256: c7d27f780ddb6cffb4730138cd1591e841f4b7edb155856901cdf5f214394fa1
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'nsis.zip'
+          Invoke-WebRequest -Uri 'https://downloads.sourceforge.net/project/nsis/NSIS%203/3.11/nsis-3.11.zip' -OutFile $zip
+          $got = (Get-FileHash -Algorithm SHA256 -Path $zip).Hash.ToLowerInvariant()
+          if ($got -ne $env:NSIS_SHA256) { Remove-Item $zip; throw 'the NSIS download does not match its pinned SHA-256' }
+          Expand-Archive -Path $zip -DestinationPath (Join-Path $env:RUNNER_TEMP 'nsis')
+          Add-Content -Path $env:GITHUB_ENV -Value ('NSISDIR=' + (Join-Path $env:RUNNER_TEMP 'nsis\nsis-3.11'))
+      # The build runs with no signing key in its environment, so no dependency script (NuGet, npm, the
+      # release tool) can read it: the packages are signed with a throwaway key made inside this step.
+      - name: Build and sum the packages
+        shell: bash
+        working-directory: source
+        env:
+          NuGetPackageSourceCredentials_github: Username=${{ github.repository_owner }};Password=${{ secrets.PACKAGES_READ_TOKEN }}
+          DOTNET_CLI_HOME: ${{ runner.temp }}/dotnet-home
+          NUGET_PACKAGES: ${{ runner.temp }}/nuget-packages
+          NUGET_HTTP_CACHE_PATH: ${{ runner.temp }}/nuget-http
+        run: |
+          assets=()
+          for f in "$RUNNER_TEMP"/macos/*; do
+            [ -f "$f" ] && assets+=(--asset "$f")
+          done
+          [ "${#assets[@]}" -gt 0 ] || { echo "the macOS job built no package" >&2; exit 1; }
+          bash packaging/build-packages.sh --out "$RUNNER_TEMP/dist" --throwaway-key "${assets[@]}"
+      # The only step that reads the signing key, and it builds nothing. The key lands in a file outside
+      # the checkout (mode 0600), removed when the step ends, whatever its result. It signs SHA256SUMS
+      # again (the bytes stay as built) and checks the result against the public key in release.json.
+      - name: Sign the checksums
+        shell: bash
+        working-directory: source
         env:
           RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
         run: |
           [ -n "$RELEASE_SIGNING_KEY" ] || { echo "the release environment has no RELEASE_SIGNING_KEY secret" >&2; exit 1; }
-          cd dist
-          ls -1 | grep -v '^SHA256SUMS' | sort > "$RUNNER_TEMP/assets.txt"
-          [ -s "$RUNNER_TEMP/assets.txt" ] || { echo "no package to list" >&2; exit 1; }
-          xargs sha256sum < "$RUNNER_TEMP/assets.txt" > SHA256SUMS
           key="$RUNNER_TEMP/release-signing-key.pem"
-          (umask 077; printf '%s\n' "$RELEASE_SIGNING_KEY" > "$key")
           trap 'rm -f "$key"' EXIT
-          openssl dgst -sha256 -sign "$key" -out SHA256SUMS.sig SHA256SUMS
+          (umask 077; printf '%s\n' "$RELEASE_SIGNING_KEY" > "$key")
+          bash packaging/sign-sums.sh --key "$key" --dir "$RUNNER_TEMP/dist"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: packages
-          path: dist/
+          path: ${{ runner.temp }}/dist/
           retention-days: 1
           if-no-files-found: error
 
@@ -189,6 +236,13 @@ jobs:
           openssl dgst -sha256 -verify "$RUNNER_TEMP/release-public-key.pem" -signature dist/SHA256SUMS.sig dist/SHA256SUMS \
             || { echo "SHA256SUMS.sig does not match the pinned public key" >&2; exit 1; }
           (cd dist && sha256sum --quiet -c SHA256SUMS) || { echo "a file does not match SHA256SUMS" >&2; exit 1; }
+          # Every file of the build is listed (the tool's manifest, SHA256SUMS and its signature aside).
+          for f in dist/*; do
+            name="$(basename "$f")"
+            case "$name" in SHA256SUMS | SHA256SUMS.sig | release-manifest.json) continue ;; esac
+            awk '{ sub(/^\*/, "", $2); print $2 }' dist/SHA256SUMS | grep -Fxq -- "$name" \
+              || { echo "$name is not listed in SHA256SUMS" >&2; exit 1; }
+          done
       - name: Release notes
         env:
           GH_TOKEN: ${{ github.token }}
@@ -220,10 +274,19 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          deb="$(cd dist && ls d3skvoice-*-linux-all.deb | head -n 1)"
-          [ -n "$deb" ] || { echo "the build has no .deb to read the version from" >&2; exit 1; }
-          version="${deb#d3skvoice-}"; version="${version%-linux-all.deb}"
+          [ -f dist/release-manifest.json ] || { echo "the build has no release-manifest.json" >&2; exit 1; }
+          version="$(jq -r '.version // empty' dist/release-manifest.json)"
+          case "$version" in
+            [0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "release-manifest.json has no valid version" >&2; exit 1 ;;
+          esac
+          case "$version" in *[!0-9A-Za-z.-]*) echo "release-manifest.json has no valid version" >&2; exit 1 ;; esac
+          [ -f "dist/d3skvoice-${version}-windows-x86_64-setup.exe" ] || { echo "the build has no Windows setup for ${version}" >&2; exit 1; }
           tag="v$version"
           pre=""; case "$version" in *-*) pre="--prerelease" ;; esac
-          gh release create "$tag" dist/* --repo "$GITHUB_REPOSITORY" --title "$tag" --notes-file "$RUNNER_TEMP/notes.md" --target "$(git -C public rev-parse HEAD)" --draft $pre
+          files=()
+          for f in dist/*; do
+            [ "$(basename "$f")" = release-manifest.json ] || files+=("$f")
+          done
+          gh release create "$tag" "${files[@]}" --repo "$GITHUB_REPOSITORY" --title "$tag" --notes-file "$RUNNER_TEMP/notes.md" --target "$(git -C public rev-parse HEAD)" --draft $pre
           gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false
